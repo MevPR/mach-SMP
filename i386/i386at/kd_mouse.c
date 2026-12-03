@@ -66,7 +66,9 @@ WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 #include <mach/boolean.h>
 #include <sys/types.h>
+#include <kern/lock.h>
 #include <kern/printf.h>
+#include <kern/sched_prim.h>
 #include <device/ds_routines.h>
 #include <device/device_types.h>
 #include <device/io_req.h>
@@ -105,6 +107,15 @@ int mouse_baud = BCNT1200;
 boolean_t	mouse_char_cmd = FALSE;		/* mouse response is to cmd */
 boolean_t	mouse_char_wanted = FALSE;	/* want mouse response */
 int		mouse_char_index;		/* mouse response */
+
+/*
+ * Protects the command responses: mouse_char_cmd, mouse_char_wanted,
+ * mouse_char_index and, while mouse_char_cmd is set, mousebuf and
+ * mousebufindex.  Raising the spl is not enough on SMP: the mouse
+ * interrupt is taken by the boot processor while the thread that sends
+ * the commands may run on any processor.
+ */
+def_simple_lock_irq_data(static, mouse_cmd_lock)
 
 #define IBM_MOUSE_IRQ	12
 
@@ -435,10 +446,13 @@ static u_char mousebuf[MOUSEBUFSIZE];	/* 5-byte packet from mouse */
 void
 mouse_handle_byte(u_char ch)
 {
+	spl_t	s;
+
 	if (show_mouse_byte) {
 		printf("%x(%c) ", ch, ch);
 	}
 
+	s = simple_lock_irq(&mouse_cmd_lock);
 	if (mouse_char_cmd) {
 	    /*
 	     *	Mouse character is response to command
@@ -449,8 +463,10 @@ mouse_handle_byte(u_char ch)
 		mouse_char_wanted = FALSE;
 		wakeup((vm_offset_t)&mousebuf);
 	    }
+	    simple_unlock_irq(s, &mouse_cmd_lock);
 	    return;
 	}
+	simple_unlock_irq(s, &mouse_cmd_lock);
 
 	if (mousebufindex == 0) {
 		switch (mouse_type) {
@@ -611,9 +627,10 @@ static void kd_mouse_write(
 
 /*
  *	Read next character from mouse, waiting for interrupt
- *	to deliver it.  Called at spltty.
+ *	to deliver it.  Called with mouse_cmd_lock held, *s being
+ *	the spl to return to when releasing it.
  */
-static int kd_mouse_read(void)
+static int kd_mouse_read(spl_t *s)
 {
 	int	ch;
 
@@ -623,9 +640,12 @@ static int kd_mouse_read(void)
 	while (mousebufindex <= mouse_char_index) {
 	    mouse_char_wanted = TRUE;
 	    assert_wait((event_t) &mousebuf, FALSE);
-	    /* We are at tty SPL level, interrupts can not happen between
-	     * assert_wait and thread_block.  */
+	    /* The interrupt may come on another processor as soon as
+	     * the lock is released; after assert_wait, its wakeup is
+	     * not lost.  */
+	    simple_unlock_irq(*s, &mouse_cmd_lock);
 	    thread_block((void (*)()) 0);
+	    *s = simple_lock_irq(&mouse_cmd_lock);
 	}
 
 	ch = mousebuf[mouse_char_index++];
@@ -645,7 +665,7 @@ static void kd_mouse_read_reset(void)
 void
 ibm_ps2_mouse_open(dev_t dev)
 {
-	spl_t	s = spltty();
+	spl_t	s = simple_lock_irq(&mouse_cmd_lock);
 
 	lastbuttons = 0;
 	mouse_char_cmd = TRUE;	/* responses are to commands */
@@ -657,54 +677,54 @@ ibm_ps2_mouse_open(dev_t dev)
 
 	kd_mouse_read_reset();
 	kd_mouse_write(0xff);	/* reset mouse */
-	if (kd_mouse_read() != 0xfa) {
-	    splx(s);
+	if (kd_mouse_read(&s) != 0xfa) {
+	    simple_unlock_irq(s, &mouse_cmd_lock);
 	    return;		/* need ACK */
 	}
 
-	(void) kd_mouse_read();	/* discard 2-character mouse ID */
-	(void) kd_mouse_read();
+	(void) kd_mouse_read(&s);	/* discard 2-character mouse ID */
+	(void) kd_mouse_read(&s);
 
 	kd_mouse_read_reset();
 	kd_mouse_write(0xea);	/* set stream mode */
-	if (kd_mouse_read() != 0xfa) {
-	    splx(s);
+	if (kd_mouse_read(&s) != 0xfa) {
+	    simple_unlock_irq(s, &mouse_cmd_lock);
 	    return;		/* need ACK */
 	}
 
 	kd_mouse_read_reset();
 	kd_mouse_write(0xf4);	/* enable */
-	if (kd_mouse_read() != 0xfa) {
-	    splx(s);
+	if (kd_mouse_read(&s) != 0xfa) {
+	    simple_unlock_irq(s, &mouse_cmd_lock);
 	    return;		/* need ACK */
 	}
 
 	kd_mouse_read_reset();
 	mouse_char_cmd = FALSE;	/* now we get mouse packets */
 
-	splx(s);
+	simple_unlock_irq(s, &mouse_cmd_lock);
 }
 
 void
 ibm_ps2_mouse_close(dev_t dev)
 {
-	spl_t	s = spltty();
+	spl_t	s = simple_lock_irq(&mouse_cmd_lock);
 
 	mouse_char_cmd = TRUE;	/* responses are to commands */
 
 	kd_mouse_read_reset();
 	kd_mouse_write(0xff);	/* reset mouse */
-	if (kd_mouse_read() == 0xfa) {
+	if (kd_mouse_read(&s) == 0xfa) {
 	    /* got ACK: discard 2-char mouse ID */
-	    (void) kd_mouse_read();
-	    (void) kd_mouse_read();
+	    (void) kd_mouse_read(&s);
+	    (void) kd_mouse_read(&s);
 	}
 
 	kd_sendcmd(0xa7);	/* disable mouse in kbd */
 	kd_cmdreg_write(0x65);	/* disallow mouse interrupts */
 				/* magic number for ibm? */
 
-	splx(s);
+	simple_unlock_irq(s, &mouse_cmd_lock);
 }
 
 /*
