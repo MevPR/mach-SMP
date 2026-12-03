@@ -68,15 +68,15 @@ unsigned int clknumb = CLKNUM;		/* interrupt interval for timer 0 */
 void
 pit_prepare_sleep(int usec)
 {
-    /* Prepare to sleep for 1/persec seconds */
+    /* Prepare to sleep for usec microseconds: load counter 2 in mode 0,
+     * with its gate low so that it does not count yet.  */
     uint64_t val = 0;
     uint8_t lsb, msb;
 
     val = inb(PITAUX_PORT);
-    val &= ~PITAUX_OUT2;
-    val |= PITAUX_GATE2;
+    val &= ~(PITAUX_OUT2 | PITAUX_GATE2);
     outb (PITAUX_PORT, val);
-    outb (PITCTL_PORT, PIT_C2 | PIT_LOADMODE | PIT_ONESHOTMODE);
+    outb (PITCTL_PORT, PIT_C2 | PIT_LOADMODE | PIT_TERMCOUNTMODE);
     val = (uint64_t)CLKNUM * usec / 1000000;
     lsb = val & 0xff;
     msb = val >> 8;
@@ -92,12 +92,15 @@ pit_sleep(void)
 
     /* Start counting down */
     val = inb(PITAUX_PORT);
-    val &= ~PITAUX_GATE2;
-    outb (PITAUX_PORT, val); /* Gate low */
     val |= PITAUX_GATE2;
     outb (PITAUX_PORT, val); /* Gate high */
 
-    /* Wait until counter reaches zero */
+    /* Wait until counter reaches zero.  In mode 0, the output goes high
+     * at terminal count and stays high, so we cannot miss it however
+     * late we look.  (In one-shot mode, QEMU 7.2 has the output high
+     * while counting instead of after terminal count, so a virtual CPU
+     * that did not look within the few microseconds of a short sleep
+     * waited forever.)  */
     while ((inb(PITAUX_PORT) & PITAUX_VAL) == 0);
 }
 
