@@ -945,6 +945,39 @@ thread_force_terminate(
 
 
 /*
+ *	thread_wait_wake_active:
+ *
+ *	Wait interruptibly until the thread stops, as reported by whoever
+ *	finds wake_active set.  Called and returns with the thread locked,
+ *	at splsched.  Returns the wait result.
+ *
+ *	The wait queues are locked before threads (see assert_wait and
+ *	thread_wakeup_prim), so we cannot use thread_sleep with the thread
+ *	locked: on another processor, the thread itself may be in
+ *	assert_wait, holding the lock of a wait queue our event hashes to
+ *	and waiting for its own thread lock.  Queue our wait with the
+ *	thread unlocked instead, and only block if nobody has cleared
+ *	wake_active (and so possibly woken us before we were queued).
+ */
+static int
+thread_wait_wake_active(thread_t thread)
+{
+	thread->wake_active = TRUE;
+	thread_unlock(thread);
+	assert_wait(TH_EV_WAKE_ACTIVE(thread), TRUE);
+	thread_lock(thread);
+	if (thread->wake_active) {
+		thread_unlock(thread);
+		thread_block(thread_no_continuation);
+	} else {
+		thread_unlock(thread);
+		clear_wait(current_thread(), THREAD_AWAKENED, FALSE);
+	}
+	thread_lock(thread);
+	return current_thread()->wait_result;
+}
+
+/*
  *	Halt a thread at a clean point, leaving it suspended.
  *
  *	must_halt indicates whether thread must halt.
@@ -1036,21 +1069,19 @@ kern_return_t thread_halt(
 	 *	Fail if wait interrupted and must_halt is false.
 	 */
 	while ((thread->ast & AST_HALT) && (!(thread->state & TH_HALTED))) {
-		thread->wake_active = TRUE;
-		thread_sleep(TH_EV_WAKE_ACTIVE(thread),
-			simple_lock_addr(thread->lock), TRUE);
+		int result = thread_wait_wake_active(thread);
 
 		if (thread->state & TH_HALTED) {
+			thread_unlock(thread);
 			(void) splx(s);
 			return KERN_SUCCESS;
 		}
-		if ((current_thread()->wait_result != THREAD_AWAKENED)
-		    && !(must_halt)) {
+		if ((result != THREAD_AWAKENED) && !(must_halt)) {
+			thread_unlock(thread);
 			(void) splx(s);
 			thread_release(thread);
 			return KERN_FAILURE;
 		}
-		thread_lock(thread);
 	}
 
 	/*
@@ -1314,11 +1345,7 @@ thread_dowait(
 		     *	(thread_block will stop it in the latter case).
 		     *	Check for failure if interrupted.
 		     */
-		    thread->wake_active = TRUE;
-		    thread_sleep(TH_EV_WAKE_ACTIVE(thread),
-				simple_lock_addr(thread->lock), TRUE);
-		    thread_lock(thread);
-		    if ((current_thread()->wait_result != THREAD_AWAKENED) &&
+		    if ((thread_wait_wake_active(thread) != THREAD_AWAKENED) &&
 			    !must_halt) {
 			ret = KERN_FAILURE;
 			break;
