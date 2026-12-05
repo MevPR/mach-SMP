@@ -108,6 +108,11 @@ running Debian GNU/Hurd on several CPUs needs the fixes from all three.
 - **glibc: fork deadlock.** `fork` resumed the signal thread before reading
   its state; the two threads could suspend each other (`/bin/sh` hung at
   boot).
+- **glibc: fork copied the ids lock while another thread held it
+  (smp-v1.1).**  The child's `exec` then waited for `_hurd_id.lock`
+  forever.  `_Fork` now takes it with the other fork locks.  Tested as a
+  glibc build with [`smp-dev/stress/forkid.c`](smp-dev/stress/forkid.c):
+  29 of 30 children hung without the fix, none of 1350 with it.
 - **libports** ([hurd-SMP](https://github.com/MevPR/hurd-SMP)): two threads could both free a port that became
   unreferenced, and a message lookup could pick up a port being freed.
 - **libfshelp:** a file record lock was freed while threads were still
