@@ -704,7 +704,7 @@ void memory_object_release(
 	 *	Keep a reference to pager port;
 	 *	the terminate might otherwise release all references.
 	 */
-	ip_reference(pager);
+	ipc_port_reference(pager);
 
 	/*
 	 *	Terminate the pager.
@@ -719,7 +719,7 @@ void memory_object_release(
 	/*
 	 *	Release reference to pager port.
 	 */
-	ip_release(pager);
+	ipc_port_release(pager);
 }
 
 /*
