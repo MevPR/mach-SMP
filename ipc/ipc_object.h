@@ -101,11 +101,14 @@ MACRO_END
 
 #define	io_reference(io)						\
 MACRO_BEGIN								\
+	assert(simple_lock_taken(&(io)->io_lock_data));			\
 	(io)->io_references++;						\
 MACRO_END
 
 #define	io_release(io)							\
 MACRO_BEGIN								\
+	assert(simple_lock_taken(&(io)->io_lock_data));			\
+	assert((io)->io_references > 0);				\
 	(io)->io_references--;						\
 MACRO_END
 
