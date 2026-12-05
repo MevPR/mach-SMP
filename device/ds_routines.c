@@ -368,7 +368,7 @@ ds_device_intr_register (device_t dev, int id,
     {
       /* If the port is installed successfully, increase its reference by 1.
        * Thus, the port won't be destroyed after its task is terminated. */
-      ip_reference (receive_port);
+      ipc_port_reference (receive_port);
     }
   return err;
 #endif /* MACH_XEN */
