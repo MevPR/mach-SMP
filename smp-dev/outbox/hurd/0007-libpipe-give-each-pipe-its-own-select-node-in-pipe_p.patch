@@ -1,0 +1,131 @@
+From 6703fb060872d1150d579f6f9f5f26d879fb97f3 Mon Sep 17 00:00:00 2001
+From: Magnus Reimann <magnus.reimann@mailbox.org>
+Date: Sat, 5 Dec 2026 02:29:59 +0100
+Subject: [PATCH] libpipe: give each pipe its own select node in
+ pipe_pair_select
+
+pipe_pair_select, when selecting for both reading and writing on two
+different pipes (the read and write pipes of a connected socket), linked
+the same struct pipe_select_cond into the pending_selects lists of both
+pipes.  The node has only one pair of next/prev pointers, so linking it
+into the second list overwrote its links in the first one: the read
+pipe's list then led into the write pipe's list and back, removing the
+node from the read pipe did not unlink it from there, and after the
+select returned, the read pipe could still point to the node in the dead
+stack frame of the selecting thread.  The next pipe_send or
+_pipe_no_writers on that pipe called pthread_cond_broadcast on whatever
+had replaced it.
+
+With several threads selecting on the same sockets at the same time, as
+Chromium does, pflocal crashed with SIGSEGV or SIGILL in
+pthread_cond_broadcast under pipe_send (S_socket_send), taking down
+every Unix domain socket of the system: X, Chromium and syslog's
+/dev/log.  On Debian GNU/Hurd with 4 processors this happened in about
+one Chromium start in ten under load.
+
+Link one node into each pipe, and let the nodes point to the condition
+the selecting thread waits on instead of containing it.
+
+* libpipe/pipe.h (struct pipe_select_cond): Make COND a pointer.
+* libpipe/pipe.c (pipe_select_cond_broadcast): Follow it.
+(pipe_pair_select): Use a node per pipe, both pointing to PENDING_COND.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libpipe/pipe.c | 25 ++++++++++++++-----------
+ libpipe/pipe.h |  5 ++++-
+ 2 files changed, 18 insertions(+), 12 deletions(-)
+
+diff --git a/libpipe/pipe.c b/libpipe/pipe.c
+index ceb9b48b..bc3af81b 100644
+--- a/libpipe/pipe.c
++++ b/libpipe/pipe.c
+@@ -137,7 +137,7 @@ pipe_select_cond_broadcast (struct pipe *pipe)
+ 
+   do
+     {
+-      pthread_cond_broadcast (&cond->cond);
++      pthread_cond_broadcast (cond->cond);
+       cond = cond->next;
+     }
+   while (cond != last);
+@@ -250,22 +250,26 @@ pipe_pair_select (struct pipe *rpipe, struct pipe *wpipe,
+     /* ugh */
+     {
+       int rpipe_blocked, wpipe_blocked;
+-      struct pipe_select_cond pending_select;
++      /* Each pipe needs its own list node: one node cannot be on two
++	 lists.  Both wake up the same condition.  */
++      pthread_cond_t pending_cond;
++      struct pipe_select_cond rpipe_select = { .cond = &pending_cond };
++      struct pipe_select_cond wpipe_select = { .cond = &pending_cond };
+       size_t wlimit = wpipe->write_limit;
+       pthread_mutex_t *lock =
+ 	(wpipe == rpipe ? &rpipe->lock : &pipe_multiple_lock);
+ 
+-      pthread_cond_init (&pending_select.cond, NULL);
++      pthread_cond_init (&pending_cond, NULL);
+ 
+       pthread_mutex_lock (lock);
+       if (rpipe == wpipe)
+-	pipe_add_select_cond (rpipe, &pending_select);
++	pipe_add_select_cond (rpipe, &rpipe_select);
+       else
+ 	{
+ 	  pthread_mutex_lock (&rpipe->lock);
+ 	  pthread_mutex_lock (&wpipe->lock);
+-	  pipe_add_select_cond (rpipe, &pending_select);
+-	  pipe_add_select_cond (wpipe, &pending_select);
++	  pipe_add_select_cond (rpipe, &rpipe_select);
++	  pipe_add_select_cond (wpipe, &wpipe_select);
+ 	}
+ 
+       rpipe_blocked =
+@@ -279,8 +283,7 @@ pipe_pair_select (struct pipe *rpipe, struct pipe *wpipe,
+ 	      pthread_mutex_unlock (&rpipe->lock);
+ 	      pthread_mutex_unlock (&wpipe->lock);
+ 	    }
+-	  err = pthread_hurd_cond_timedwait_np (&pending_select.cond, lock,
+-						tsp);
++	  err = pthread_hurd_cond_timedwait_np (&pending_cond, lock, tsp);
+ 	  if (rpipe != wpipe)
+ 	    {
+ 	      pthread_mutex_lock (&rpipe->lock);
+@@ -303,11 +306,11 @@ pipe_pair_select (struct pipe *rpipe, struct pipe *wpipe,
+ 	}
+ 
+       if (rpipe == wpipe)
+-	pipe_remove_select_cond (rpipe, &pending_select);
++	pipe_remove_select_cond (rpipe, &rpipe_select);
+       else
+ 	{
+-	  pipe_remove_select_cond (rpipe, &pending_select);
+-	  pipe_remove_select_cond (wpipe, &pending_select);
++	  pipe_remove_select_cond (rpipe, &rpipe_select);
++	  pipe_remove_select_cond (wpipe, &wpipe_select);
+ 	  pthread_mutex_unlock (&rpipe->lock);
+ 	  pthread_mutex_unlock (&wpipe->lock);
+ 	}
+diff --git a/libpipe/pipe.h b/libpipe/pipe.h
+index ca9a6874..8d5fb230 100644
+--- a/libpipe/pipe.h
++++ b/libpipe/pipe.h
+@@ -62,11 +62,14 @@ extern struct pipe_class *stream_pipe_class;
+ extern struct pipe_class *dgram_pipe_class;
+ extern struct pipe_class *seqpack_pipe_class;
+ 
++/* A select waiting on a pipe, linked into the pipe's PENDING_SELECTS.
++   A select on two pipes links one of these into each pipe; both point to
++   the condition it waits on.  */
+ struct pipe_select_cond
+ {
+   struct pipe_select_cond *next;
+   struct pipe_select_cond *prev;
+-  pthread_cond_t cond;
++  pthread_cond_t *cond;
+ };
+ 
+ /* A unidirectional data pipe; it transfers data from READER to WRITER.  */
+-- 
+2.54.0 (Apple Git-157)
+

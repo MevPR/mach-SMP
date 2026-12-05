@@ -1,0 +1,33 @@
+From 6c1f557e0cea4a99f6e852822747a5067c747dfa Mon Sep 17 00:00:00 2001
+From: Magnus Reimann <magnus.reimann@mailbox.org>
+Date: Sat, 5 Dec 2026 08:13:38 +0100
+Subject: [PATCH] device: take the port lock for the interrupt port's reference
+
+ds_device_intr_register adds a reference to the interrupt notification
+port with ip_reference, without the port lock, so on a multiprocessor
+it can race with other reference changes of that port and lose one.
+
+* device/ds_routines.c (ds_device_intr_register): Use
+ipc_port_reference instead of ip_reference.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ device/ds_routines.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/device/ds_routines.c b/device/ds_routines.c
+index 0db4f8cd..e9fd0aec 100644
+--- a/device/ds_routines.c
++++ b/device/ds_routines.c
+@@ -368,7 +368,7 @@ ds_device_intr_register (device_t dev, int id,
+     {
+       /* If the port is installed successfully, increase its reference by 1.
+        * Thus, the port won't be destroyed after its task is terminated. */
+-      ip_reference (receive_port);
++      ipc_port_reference (receive_port);
+     }
+   return err;
+ #endif /* MACH_XEN */
+-- 
+2.54.0 (Apple Git-157)
+

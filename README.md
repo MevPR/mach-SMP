@@ -38,11 +38,11 @@ running Debian GNU/Hurd on several CPUs needs the fixes from all three.
 |---|---|
 | **Kernel** | all CPUs usable with the boot option `smp_pset=default` |
 | **Debian GNU/Hurd amd64, 2 CPUs** | boots, and passes a parallel build/sort/tar/find/fork stress test 6 times out of 6 (before the fixes: 3 of 5 runs hung) |
-| **gnumach tests** | 20 of 20 pass (test-multiboot skipped as before), on an SMP kernel (2 CPUs) and on a uniprocessor kernel; i386 builds without new warnings |
+| **gnumach tests** | 20 of 20 pass (test-multiboot skipped as before), on an SMP kernel (2 CPUs) and on a uniprocessor kernel; i386 builds without new warnings (smp-v1.0, branch `submit-smp`). smp-v1.1 (`smp-integration2`): its 13 tests pass, test-multiboot skipped |
 | **Chromium, 2 CPUs** | **opens and renders https://www.duckduckgo.com** in a window (Xvfb), on the SMP kernel with `smp_pset=default`, with the hurd-SMP fixes installed and no kernel panic ([screenshot](smp-dev/chromium/duckduckgo-smp2.png)); about 15 minutes under QEMU without KVM, reproduced in a second run. See [`smp-dev/chromium/`](smp-dev/chromium) |
-| **Chromium, 4 CPUs, 8 GB** | renders it too ([screenshot](smp-dev/chromium/duckduckgo-4cpu-8gb.png)), in 3 runs of 4 (one with the release image); in the other one pflocal deallocated a port name it no longer held ("deallocating a bogus port") and ssh stopped answering; under investigation |
-| **Release** | [smp-v1.0](https://github.com/MevPR/mach-SMP/releases/tag/smp-v1.0): **ready-to-run QEMU image** (`hurd-smp-v1.0.qcow2` + `run-hurd-smp.sh`, 4 CPUs/8 GB by default), tested kernel, Hurd binaries, all patch series |
-| **Upstream** | all fixes prepared as patch series in [`smp-dev/outbox/`](smp-dev/outbox) (22 gnumach patches), **not yet sent** to bug-hurd@gnu.org and libc-alpha@sourceware.org |
+| **Chromium, 4 CPUs, 8 GB** | renders it too ([screenshot](smp-dev/chromium/duckduckgo-4cpu-8gb.png)). With smp-v1.1 the image boots straight into X with Chromium 0hurd3 and shows the page about 2 minutes after power-on (QEMU without KVM on an M3 Ultra, also under UTM); 59 of 60 cold starts with four VMs booting in parallel, the other one showed no Chromium window (userland, under investigation) |
+| **Release** | [smp-v1.1](https://github.com/MevPR/mach-SMP/releases/tag/smp-v1.1): **ready-to-run image** for QEMU (`hurd-smp-v1.1.qcow2` + `run-hurd-smp.sh`) and **UTM on macOS** (`Hurd-SMP-v1.1.utm.zip`), tested kernel, Hurd binaries, all patch series; earlier: [smp-v1.0](https://github.com/MevPR/mach-SMP/releases/tag/smp-v1.0) |
+| **Upstream** | all fixes prepared as patch series in [`smp-dev/outbox/`](smp-dev/outbox) (22 gnumach patches, 6 more for smp-v1.1 in `gnumach-v1.1/`, 7 hurd patches), **not yet sent** to bug-hurd@gnu.org and libc-alpha@sourceware.org |
 | **Open** | with Debian's Hurd servers *without* the hurd-SMP fixes, Chromium load gave "task ext2fs looked up a bogus port" and a hang (not seen since the fixes are installed); the netdde DHCP hang (1 boot in about 7 of the November 2026 image) did not recur in 8 boots with the libddekit fix applied as a binary patch (`smp-dev/testpatch/binpatch.py netdde2026`); the rumpkernel fix is tested through a rebuilt object linked into rumpdisk, not a package rebuild; the glibc fixes were tested as binary patches, not as a glibc rebuild |
 
 ## What was fixed and improved
@@ -80,6 +80,20 @@ running Debian GNU/Hurd on several CPUs needs the fixes from all three.
   ("double paging"), the kernel reused the page after handing it to the
   pager, which on SMP may already be using or freeing it (found by
   inspection).
+- **Fixed (smp-v1.1): port reference counts changed without the port
+  lock** in `memory_object_release` and for device interrupt ports; a
+  concurrent change on another CPU was lost, and a port was freed while
+  in use (assertion `io_references > 0`, the kernel rebooted silently in
+  about 2 boots of 100).  Found with a debug kernel that asserts the lock
+  on every reference count change (branch `debug-ioref-lock`).
+- **Fixed (smp-v1.1): lock order deadlocks** in `thread_dowait`,
+  `thread_halt` and `thread_suspend`: they waited with the target
+  thread locked, against the wait queue → thread lock order of
+  `thread_wakeup`; all CPUs spun and the system froze (about 1 boot in
+  40 under Chromium).
+- **Fixed (smp-v1.1):** a lost wakeup in the PS/2 mouse driver hung the
+  Hurd console; the PIT delay loop never ended on QEMU 7.2 (UTM 4.5) in
+  mode 1, so the other CPUs never started.
 
 ### Hurd userland
 
@@ -104,6 +118,10 @@ running Debian GNU/Hurd on several CPUs needs the fixes from all three.
   it.
 - **libpager:** the memory object control port was used while the object
   was being terminated.
+- **libpipe (smp-v1.1):** `pipe_pair_select` linked one select node
+  into the lists of two pipes; with several threads selecting on the same
+  sockets (Chromium), pflocal crashed in `pthread_cond_broadcast` and took
+  every Unix socket of the system with it.
 - **libddekit (netdde):** the driver timer thread could wait forever when
   the next timer was due within 1 ms; the network never came up.
 - **console-client:** when the Hurd console started more slowly than the

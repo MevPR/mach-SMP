@@ -1,0 +1,56 @@
+From d8ba55dc88ec34a14bb57cd2115fcdb1eef10a62 Mon Sep 17 00:00:00 2001
+From: Magnus Reimann <magnus.reimann@mailbox.org>
+Date: Sat, 5 Dec 2026 08:05:32 +0100
+Subject: [PATCH] vm: take the pager port lock for memory_object_release's
+ reference
+
+memory_object_release holds a reference to the pager port across
+memory_object_terminate with ip_reference and ip_release, which change
+io_references without the port lock.  On a multiprocessor another
+processor may change the count of the same port at the same time under
+the lock, for instance when the pager's send right is copied in or
+destroyed, and one of the two updates is lost.  The port then loses a
+reference it still has and is freed while in use, or keeps one too many.
+
+Under Debian GNU/Hurd with 4 processors this showed as the assertion
+"object->io_references > 0" in ipc_object_release when a task destroyed
+a receive right during boot, in about two boots of a hundred.  A kernel
+that asserts the object lock in io_reference and io_release stops here
+during the first exec.
+
+ip_release also never frees the port when it drops the last reference.
+Use ipc_port_reference and ipc_port_release, which lock the port.
+
+* vm/vm_object.c (memory_object_release): Use ipc_port_reference and
+ipc_port_release instead of ip_reference and ip_release.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ vm/vm_object.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/vm/vm_object.c b/vm/vm_object.c
+index c7714a44..fbda81ce 100644
+--- a/vm/vm_object.c
++++ b/vm/vm_object.c
+@@ -704,7 +704,7 @@ void memory_object_release(
+ 	 *	Keep a reference to pager port;
+ 	 *	the terminate might otherwise release all references.
+ 	 */
+-	ip_reference(pager);
++	ipc_port_reference(pager);
+ 
+ 	/*
+ 	 *	Terminate the pager.
+@@ -719,7 +719,7 @@ void memory_object_release(
+ 	/*
+ 	 *	Release reference to pager port.
+ 	 */
+-	ip_release(pager);
++	ipc_port_release(pager);
+ }
+ 
+ /*
+-- 
+2.54.0 (Apple Git-157)
+

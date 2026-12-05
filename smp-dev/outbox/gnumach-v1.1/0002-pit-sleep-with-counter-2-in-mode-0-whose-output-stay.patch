@@ -1,0 +1,91 @@
+From 1c5782ff7a42ed20f571c0fadf03d1e403bc713c Mon Sep 17 00:00:00 2001
+From: Magnus Reimann <magnus.reimann@mailbox.org>
+Date: Thu, 3 Dec 2026 22:24:07 +0100
+Subject: [PATCH] pit: sleep with counter 2 in mode 0, whose output stays high
+
+pit_udelay programmed counter 2 in one-shot mode (mode 1), triggered it
+with a rising edge on its gate, and polled the output until it went
+high.  QEMU 7.2 (the version shipped with UTM 4.5 on macOS) models the
+mode 1 output the other way round: high while counting, low after
+terminal count.  The loop then only ends if the first poll happens
+before the count runs out, which is 9 microseconds for the pit_udelay
+(10) between the two STARTUP IPIs.  Under TCG, a virtual CPU easily
+misses that while the processors it has just started compete with it
+for the global I/O lock, and the boot processor then polled forever:
+about one boot in 90 with 4 processors hung after "Sending IPIs from
+BSP", with all application processors started.
+
+Use mode 0 (interrupt on terminal count) instead: its output goes high
+at terminal count and stays high, on hardware and in every QEMU
+version.  The counter is loaded with its gate low and started by
+raising the gate.
+
+* i386/i386/pit.h (PIT_TERMCOUNTMODE): New macro.
+* i386/i386/pit.c (pit_prepare_sleep): Load counter 2 in mode 0 with
+its gate low.
+(pit_sleep): Start it by raising the gate.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ i386/i386/pit.c | 17 ++++++++++-------
+ i386/i386/pit.h |  1 +
+ 2 files changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/i386/i386/pit.c b/i386/i386/pit.c
+index 22a68183..2f2f2314 100644
+--- a/i386/i386/pit.c
++++ b/i386/i386/pit.c
+@@ -68,15 +68,15 @@ unsigned int clknumb = CLKNUM;		/* interrupt interval for timer 0 */
+ void
+ pit_prepare_sleep(int usec)
+ {
+-    /* Prepare to sleep for 1/persec seconds */
++    /* Prepare to sleep for usec microseconds: load counter 2 in mode 0,
++     * with its gate low so that it does not count yet.  */
+     uint64_t val = 0;
+     uint8_t lsb, msb;
+ 
+     val = inb(PITAUX_PORT);
+-    val &= ~PITAUX_OUT2;
+-    val |= PITAUX_GATE2;
++    val &= ~(PITAUX_OUT2 | PITAUX_GATE2);
+     outb (PITAUX_PORT, val);
+-    outb (PITCTL_PORT, PIT_C2 | PIT_LOADMODE | PIT_ONESHOTMODE);
++    outb (PITCTL_PORT, PIT_C2 | PIT_LOADMODE | PIT_TERMCOUNTMODE);
+     val = (uint64_t)CLKNUM * usec / 1000000;
+     lsb = val & 0xff;
+     msb = val >> 8;
+@@ -92,12 +92,15 @@ pit_sleep(void)
+ 
+     /* Start counting down */
+     val = inb(PITAUX_PORT);
+-    val &= ~PITAUX_GATE2;
+-    outb (PITAUX_PORT, val); /* Gate low */
+     val |= PITAUX_GATE2;
+     outb (PITAUX_PORT, val); /* Gate high */
+ 
+-    /* Wait until counter reaches zero */
++    /* Wait until counter reaches zero.  In mode 0, the output goes high
++     * at terminal count and stays high, so we cannot miss it however
++     * late we look.  (In one-shot mode, QEMU 7.2 has the output high
++     * while counting instead of after terminal count, so a virtual CPU
++     * that did not look within the few microseconds of a short sleep
++     * waited forever.)  */
+     while ((inb(PITAUX_PORT) & PITAUX_VAL) == 0);
+ }
+ 
+diff --git a/i386/i386/pit.h b/i386/i386/pit.h
+index cc309460..ca62ced1 100644
+--- a/i386/i386/pit.h
++++ b/i386/i386/pit.h
+@@ -75,6 +75,7 @@ WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ #define PIT_SQUAREMODE	0x06		/* square-wave mode */
+ #define PIT_RATEMODE	0x04		/* rate generator mode */
+ #define PIT_ONESHOTMODE	0x02		/* one-shot mode */
++#define PIT_TERMCOUNTMODE	0x00		/* interrupt on terminal count */
+ 
+ /* Used for Timer 2. */
+ #define PIT_C2		0x80            /* select counter 2 */
+-- 
+2.54.0 (Apple Git-157)
+

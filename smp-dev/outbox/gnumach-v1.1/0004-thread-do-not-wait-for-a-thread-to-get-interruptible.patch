@@ -1,0 +1,71 @@
+From cfb8c3d30402293dd4e8989de79a04830f483089 Mon Sep 17 00:00:00 2001
+From: Magnus Reimann <magnus.reimann@mailbox.org>
+Date: Sat, 5 Dec 2026 06:59:34 +0100
+Subject: [PATCH] thread: do not wait for a thread to get interruptible with it
+ locked
+
+thread_suspend waits for the thread it suspends to leave TH_UNINT by
+calling assert_wait with the lock of that thread held, the same reversed
+lock order as thread_dowait and thread_halt had: assert_wait takes the
+lock of the wait queue its event hashes to, while thread_wakeup_prim
+holds that lock and takes the locks of the threads it wakes.  If the
+thread being suspended sleeps uninterruptibly, for instance on the
+kmutex of a gsync bucket, and the owner of that kmutex releases it on
+another processor while the event of our wait hashes to the same queue,
+the releaser holds the wait queue lock and spins on the thread lock
+while we hold the thread lock and spin on the wait queue lock.  Every
+other thread taking that kmutex then spins on its interlock as well.
+
+Seen once in 40 cold starts of Chromium on Debian GNU/Hurd with 4
+processors: gsync_wake and gsync_wait spinning in kmutex_lock,
+kmutex_unlock spinning in thread_wakeup_prim and thread_suspend spinning
+in assert_wait.
+
+Queue the wait with the thread unlocked and check TH_UNINT again with it
+locked, as thread_wait_wake_active does: whoever clears TH_UNINT does so
+with the thread locked and wakes TH_EV_STATE afterwards.
+
+thread_freeze has the same pattern but only serves thread and processor
+set assignment.
+
+* kern/thread.c (thread_suspend): Do not call assert_wait with the
+thread locked.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ kern/thread.c | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/kern/thread.c b/kern/thread.c
+index 2d40908b..93730a53 100644
+--- a/kern/thread.c
++++ b/kern/thread.c
+@@ -1402,11 +1402,22 @@ kern_return_t thread_suspend(
+ 	hold = FALSE;
+ 	spl = splsched();
+ 	thread_lock(thread);
+-	/* Wait for thread to get interruptible */
++	/* Wait for thread to get interruptible.  As in
++	   thread_wait_wake_active, queue the wait with the thread
++	   unlocked: whoever clears TH_UNINT does so with the thread
++	   locked and wakes us afterwards, so if it is still set we
++	   can block.  */
+ 	while (thread->state & TH_UNINT) {
+-		assert_wait(TH_EV_STATE(thread), TRUE);
+ 		thread_unlock(thread);
+-		thread_block(thread_no_continuation);
++		assert_wait(TH_EV_STATE(thread), TRUE);
++		thread_lock(thread);
++		if (thread->state & TH_UNINT) {
++			thread_unlock(thread);
++			thread_block(thread_no_continuation);
++		} else {
++			thread_unlock(thread);
++			clear_wait(current_thread(), THREAD_AWAKENED, FALSE);
++		}
+ 		thread_lock(thread);
+ 	}
+ 	if (thread->user_stop_count++ == 0) {
+-- 
+2.54.0 (Apple Git-157)
+
