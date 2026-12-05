@@ -1402,11 +1402,22 @@ kern_return_t thread_suspend(
 	hold = FALSE;
 	spl = splsched();
 	thread_lock(thread);
-	/* Wait for thread to get interruptible */
+	/* Wait for thread to get interruptible.  As in
+	   thread_wait_wake_active, queue the wait with the thread
+	   unlocked: whoever clears TH_UNINT does so with the thread
+	   locked and wakes us afterwards, so if it is still set we
+	   can block.  */
 	while (thread->state & TH_UNINT) {
-		assert_wait(TH_EV_STATE(thread), TRUE);
 		thread_unlock(thread);
-		thread_block(thread_no_continuation);
+		assert_wait(TH_EV_STATE(thread), TRUE);
+		thread_lock(thread);
+		if (thread->state & TH_UNINT) {
+			thread_unlock(thread);
+			thread_block(thread_no_continuation);
+		} else {
+			thread_unlock(thread);
+			clear_wait(current_thread(), THREAD_AWAKENED, FALSE);
+		}
 		thread_lock(thread);
 	}
 	if (thread->user_stop_count++ == 0) {
