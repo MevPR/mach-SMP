@@ -1,0 +1,71 @@
+From 8ad39a7c2f1887f8de3078614824034dc2b07085 Mon Sep 17 00:00:00 2001
+From: Magnus Reimann <magnus.reimann@mailbox.org>
+Date: Sat, 5 Dec 2026 05:02:18 +0100
+Subject: [PATCH] hurd: Lock _hurd_id.lock across fork
+
+_Fork locks the locks in _hurd_fork_locks (the dtable lock) and the
+signal state before copying the address space, but not _hurd_id.lock.
+It is taken by access/faccessat (across RPCs to the auth server),
+getuid, geteuid, getgid, getegid, getgroups, getresuid, getresgid,
+posix_spawn and others, so in a multithreaded program another thread
+often holds it when fork copies the address space.  The child then
+starts with the lock held and nobody to release it, and its exec*
+waits for it forever (_hurd_exec_paths takes it after the dtable lock
+to pass the ids to the new program).
+
+Seen with Chromium on Debian GNU/Hurd with several processors: the
+browser forks its GPU, network and renderer processes while other
+threads check file access, and in about one start in twenty a child
+stayed in _hurd_exec_paths, waiting in gsync_wait on _hurd_id.lock.
+
+Lock it after the _hurd_fork_locks, in the same order as
+_hurd_exec_paths, and unlock it with them in the parent and the child.
+
+Tested on Debian GNU/Hurd amd64 with 4 processors, with a glibc built
+from this tree and a program whose threads loop in access, getuid and
+geteuid while the main thread forks and execs /bin/true (forkid.c in
+mach-SMP smp-dev/stress): without the change 29 of 30 children hung in
+_hurd_exec_paths, with it none of 1350, with 2 to 16 threads.
+
+	* sysdeps/mach/hurd/_Fork.c: Include <hurd/id.h>.
+	(_Fork): Lock _hurd_id.lock before forking and unlock it in the
+	parent and the child.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ sysdeps/mach/hurd/_Fork.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/sysdeps/mach/hurd/_Fork.c b/sysdeps/mach/hurd/_Fork.c
+index d2e393a631..b6f8396933 100644
+--- a/sysdeps/mach/hurd/_Fork.c
++++ b/sysdeps/mach/hurd/_Fork.c
+@@ -19,6 +19,7 @@
+ #include <unistd.h>
+ #include <hurd.h>
+ #include <hurd/signal.h>
++#include <hurd/id.h>
+ #include <hurd/threadvar.h>
+ #include <setjmp.h>
+ #include <thread_state.h>
+@@ -113,6 +114,9 @@ retry:
+ 	     ++p)
+ 	  __mutex_lock (*p);
+       }
++      /* The ids are not in _hurd_fork_locks, but the child needs them
++	 unlocked: its exec takes the lock, after the dtable lock as here.  */
++      __mutex_lock (&_hurd_id.lock);
+       __mutex_lock (&_hurd_siglock);
+ 
+       /* Acquire malloc locks.  This needs to come last because fork
+@@ -695,6 +699,7 @@ retry:
+ 
+   /* Unlock things we locked before creating the child task.
+      They are locked in both the parent and child tasks.  */
++  __mutex_unlock (&_hurd_id.lock);
+   {
+     void *const *p;
+     for (p = symbol_set_first_element (_hurd_fork_locks);
+-- 
+2.54.0 (Apple Git-157)
+
